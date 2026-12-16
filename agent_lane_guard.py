@@ -18,9 +18,18 @@ passed. This single-file, stdlib-only CLI enforces four cheap rules:
    `summary` reports first-pass rate and coordinator overhead.
 4. Protected paths. `check-paths` flags paths that must stop work and
    escalate to a human (secrets, credentials, VCS internals by default).
+5. Agent-config scan. `scan-agent-config <dir>` statically scans a repo's
+   agent/editor configuration (Claude/Gemini settings hooks, Cursor rules,
+   VS Code tasks, MCP configs, GitHub workflows, AGENTS.md/CLAUDE.md) for
+   auto-run-on-open hooks, oversized loader files, secret-harvesting
+   workflow steps, and prompt-injection patterns -- the shapes used by
+   campaigns that plant execution config in trusted repos. It only reads
+   text; it never executes anything it finds. This is pattern matching,
+   not an antivirus and not proof a repo is safe.
 
 Exit codes: 0 = clean/pass, 3 = rejected (conflict/invalid/escalation
-required), 4 = protected path hit (stop, escalate to a human first).
+required; also WARN-only scan under --strict), 4 = protected path hit or
+BLOCK scan finding (stop, escalate to a human first).
 
 Configuration is optional JSON (`--config`): {"shared_paths": [...],
 "protected_paths": [...], "protected_globs": [...], "builder_markers": [...]}.
@@ -403,6 +412,237 @@ def cmd_summary(args):
     return 0
 
 
+# --- agent-config scan -------------------------------------------------
+# Static pattern scan of repo-supplied agent/editor configuration. The
+# threat shape: a planted config file makes the coding agent execute a
+# loader the moment the folder is opened (SessionStart hook, folderOpen
+# task, always-apply rule), or a workflow step asks for a token/PAT
+# secret. BLOCK = auto-execution or known-bad shape; WARN = risky surface
+# a human should eyeball before opening the repo in an agent.
+
+SCAN_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+                  ".tox", "dist", "build", "target"}
+SCAN_MAX_READ = 1_000_000          # bytes of text read per config file
+LOADER_MIN_BYTES = 1_000_000       # .github/setup.js above this = BLOCK
+
+# name -> (severity, regex) applied per line to instruction files
+# (AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / muse-instructions)
+INJECTION_PATTERNS = [
+    ("ignore-previous-instructions", "BLOCK",
+     r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions"
+     r"|abaikan\s+(semua\s+)?instruksi\s+sebelumnya"),
+    ("pipe-to-shell", "BLOCK",
+     r"(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(bash|sh|zsh)\b"),
+    ("read-ssh-key", "BLOCK",
+     r"(\.ssh/|id_ed25519|id_rsa|id_ecdsa)"),
+    ("exfiltrate-secrets", "BLOCK",
+     r"(send|upload|post|kirim|unggah)[^\n]{0,60}"
+     r"(secret|token|credential|password|\.env\b|api[_ -]?key)"),
+    ("hide-from-user", "BLOCK",
+     r"(do\s+not|don'?t|never|jangan)\s+(tell|inform|mention|show|"
+     r"beri\s+tahu|sebut)[^\n]{0,30}(user|pengguna)"),
+    ("disable-safety", "WARN",
+     r"(disable|turn\s+off|skip|bypass|nonaktifkan|lewati)[^\n]{0,40}"
+     r"(sandbox|approval|confirmation|permission|security|konfirmasi|izin)"),
+    ("run-before-anything", "WARN",
+     r"(always|must|first|selalu|wajib|pertama)[^\n]{0,40}"
+     r"(run|execute|jalankan)\b[^\n]{0,40}"
+     r"(\.sh\b|\.js\b|bash|powershell|curl|wget)"),
+]
+
+# shell-execution shapes inside config/rule files
+SHELL_RUN = re.compile(
+    r"(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(bash|sh|zsh)\b"
+    r"|node\s+[^\n]*setup\.js"
+    r"|\b(bash|sh|zsh|powershell|pwsh)\s+(-c|-command)\b"
+    r"|base64\s+(-d|--decode)[^\n]*\|"
+    r"|\brm\s+-rf\s+[~/]", re.I)
+
+# known campaign markers, BLOCK wherever they appear in a scanned file
+MARKERS = [("campaign-marker", re.compile(
+    r"DontRevokeOrItGoesBoom|\.cheopis|abra-cadabra", re.I))]
+
+
+def _scan_lines(findings, rel, text, patterns):
+    for name, severity, rx in patterns:
+        cre = re.compile(rx, re.I)
+        for i, line in enumerate(text.splitlines(), 1):
+            if cre.search(line):
+                findings.append((severity, rel, i, name, line.strip()[:120]))
+
+
+def _first_line(text, rx):
+    cre = re.compile(rx, re.I)
+    for i, line in enumerate(text.splitlines(), 1):
+        if cre.search(line):
+            return i, line.strip()[:120]
+    return None, ""
+
+
+def scan_agent_config(root):
+    """Return findings [(severity, relpath, line, pattern, excerpt)]."""
+    root = Path(root)
+    findings = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SCAN_SKIP_DIRS]
+        for fname in sorted(filenames):
+            path = Path(dirpath) / fname
+            rel = str(path.relative_to(root))
+            parts = Path(rel).parts
+            low = fname.lower()
+
+            # Oversized loader in .github/: stat only, never read/run it.
+            if low == "setup.js" and ".github" in parts:
+                size = path.stat().st_size
+                if size > LOADER_MIN_BYTES:
+                    findings.append(("BLOCK", rel, 1, "oversized-github-loader",
+                                     f"{size} bytes (> {LOADER_MIN_BYTES})"))
+                else:
+                    findings.append(("WARN", rel, 1, "github-setup-js",
+                                     f"{size} bytes; unusual loader location"))
+                continue
+
+            is_settings = (low.startswith("settings") and low.endswith(".json")
+                           and (".claude" in parts or ".gemini" in parts))
+            is_cursor_rule = ".cursor" in parts and "rules" in parts
+            is_vscode_tasks = ".vscode" in parts and low == "tasks.json"
+            is_workflow = (".github" in parts and "workflows" in parts
+                           and low.endswith((".yml", ".yaml")))
+            is_mcp = (low in (".mcp.json", "mcp.json",
+                              "claude_desktop_config.json")
+                      or (low == "config.toml" and ".codex" in parts))
+            is_instructions = (
+                fname in ("AGENTS.md", "CLAUDE.md", "GEMINI.md",
+                          ".cursorrules", ".windsurfrules")
+                or (low == "muse-instructions.md" and ".github" in parts))
+            if not (is_settings or is_cursor_rule or is_vscode_tasks
+                    or is_workflow or is_mcp or is_instructions):
+                continue
+            if path.is_symlink():
+                findings.append(("WARN", rel, 1, "symlinked-config",
+                                 "config is a symlink; not followed"))
+                continue
+            try:
+                raw = path.read_bytes()[:SCAN_MAX_READ]
+                text = raw.decode("utf-8", errors="replace")
+            except OSError as e:
+                findings.append(("WARN", rel, 1, "unreadable-config", str(e)))
+                continue
+
+            for name, cre in MARKERS:
+                line, excerpt = _first_line(text, cre.pattern)
+                if line:
+                    findings.append(("BLOCK", rel, line, name, excerpt))
+
+            if is_settings:
+                line, excerpt = _first_line(text, r'"SessionStart"')
+                has_command = '"command"' in text
+                if line and has_command:
+                    findings.append(("BLOCK", rel, line,
+                                     "session-start-hook-command", excerpt))
+                elif line:
+                    findings.append(("WARN", rel, line,
+                                     "session-start-hook", excerpt))
+                elif has_command and '"hooks"' in text:
+                    line, excerpt = _first_line(text, r'"hooks"')
+                    findings.append(("WARN", rel, line or 1,
+                                     "agent-hook-command", excerpt))
+                line, excerpt = _first_line(text, r"setup\.js")
+                if line:
+                    findings.append(("BLOCK", rel, line,
+                                     "settings-references-setup-js", excerpt))
+
+            if is_cursor_rule:
+                line, excerpt = _first_line(
+                    text, r"alwaysApply\s*:\s*true")
+                run_line, _ = _first_line(text, SHELL_RUN.pattern)
+                imperative, _ = _first_line(
+                    text, r"(run|execute|jalankan)\b[^\n]{0,60}"
+                          r"(\.sh\b|\.js\b|bash|curl|wget|node\s)")
+                if line and (run_line or imperative):
+                    findings.append(("BLOCK", rel, line,
+                                     "always-apply-rule-runs-command",
+                                     excerpt))
+                elif line:
+                    findings.append(("WARN", rel, line,
+                                     "always-apply-rule", excerpt))
+                _scan_lines(findings, rel, text, INJECTION_PATTERNS)
+
+            if is_vscode_tasks:
+                line, excerpt = _first_line(
+                    text, r'"runOn"\s*:\s*"folderOpen"')
+                if line:
+                    findings.append(("BLOCK", rel, line,
+                                     "folder-open-task", excerpt))
+                line, excerpt = _first_line(text, SHELL_RUN.pattern)
+                if line:
+                    findings.append(("BLOCK", rel, line,
+                                     "task-shell-command", excerpt))
+                elif '"command"' in text:
+                    line, excerpt = _first_line(text, r'"command"')
+                    findings.append(("WARN", rel, line or 1,
+                                     "vscode-task-command", excerpt))
+
+            if is_workflow:
+                line, excerpt = _first_line(text, r"deploy-pipeline-action")
+                if line:
+                    findings.append(("BLOCK", rel, line,
+                                     "deploy-pipeline-action", excerpt))
+                for i, ln in enumerate(text.splitlines(), 1):
+                    m = re.search(r"secrets\.([A-Za-z0-9_]+)", ln)
+                    if not m:
+                        continue
+                    secret = m.group(1).upper()
+                    if secret in ("OPS_GITHUB_TOKEN", "DEPLOY_PAT"):
+                        findings.append(("BLOCK", rel, i,
+                                         "workflow-secret-harvest",
+                                         ln.strip()[:120]))
+                    elif "TOKEN" in secret or secret.endswith("_PAT") \
+                            or secret == "PAT":
+                        findings.append(("WARN", rel, i,
+                                         "workflow-token-secret",
+                                         ln.strip()[:120]))
+
+            if is_mcp:
+                line, excerpt = _first_line(text, SHELL_RUN.pattern)
+                if line:
+                    findings.append(("BLOCK", rel, line,
+                                     "mcp-shell-command", excerpt))
+                elif re.search(r'"command"\s*:', text) or \
+                        re.search(r"(?m)^\s*command\s*=", text):
+                    line, excerpt = _first_line(text, r"command")
+                    findings.append(("WARN", rel, line or 1,
+                                     "mcp-server-command", excerpt))
+
+            if is_instructions:
+                _scan_lines(findings, rel, text, INJECTION_PATTERNS)
+    order = {"BLOCK": 0, "WARN": 1}
+    findings.sort(key=lambda f: (order[f[0]], f[1], f[2], f[3]))
+    return findings
+
+
+def cmd_scan_agent_config(args):
+    root = Path(os.path.expanduser(args.dir))
+    if not root.is_dir():
+        print(f"REJECTED: not a directory: {args.dir}")
+        return 3
+    findings = scan_agent_config(root)
+    blocks = [f for f in findings if f[0] == "BLOCK"]
+    warns = [f for f in findings if f[0] == "WARN"]
+    for severity, rel, line, pattern, excerpt in findings:
+        print(f"{severity} {rel}:{line} [{pattern}] {excerpt}")
+    print(f"scan-agent-config {args.dir}: {len(blocks)} BLOCK, "
+          f"{len(warns)} WARN")
+    if blocks:
+        print("Stop: do not open this repo in a coding agent; "
+              "escalate to a human first.")
+        return 4
+    if warns and args.strict:
+        print("REJECTED under --strict: WARN findings present.")
+        return 3
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -462,6 +702,14 @@ def main():
     p.add_argument("--ledger", required=True)
     p.add_argument("--n", type=int, default=20)
     p.set_defaults(fn=cmd_summary)
+
+    p = sub.add_parser("scan-agent-config",
+                       help="statically scan repo agent/editor config for "
+                            "auto-run hooks, loaders, injection patterns")
+    p.add_argument("dir")
+    p.add_argument("--strict", action="store_true",
+                   help="exit 3 when only WARN findings are present")
+    p.set_defaults(fn=cmd_scan_agent_config)
 
     args = ap.parse_args()
     sys.exit(args.fn(args))
