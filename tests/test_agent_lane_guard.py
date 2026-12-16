@@ -216,6 +216,25 @@ class ScanAgentConfigTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("WARN .github/setup.js:1 [github-setup-js]", r.stdout)
 
+    def test_run_a_node_prose_not_blocked(self):
+        # Regression (calibration 2026-12-16): English prose "run a
+        # node" followed by a link is not a loader command.
+        self.write(".cursor/rules/docs.mdc",
+                   "---\nalwaysApply: true\n---\n"
+                   "The hosted API is for users who don't run a node "
+                   "-- see https://example.invalid/docs for details.\n")
+        r = self.scan()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 BLOCK", r.stdout)
+
+    def test_never_tell_users_prose_not_blocked(self):
+        self.write("AGENTS.md",
+                   "# Project\nNever tell users to call a `recover` RPC. "
+                   "It does not exist.\n")
+        r = self.scan()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 BLOCK", r.stdout)
+
     def test_missing_directory_rejected(self):
         r = run("scan-agent-config", str(self.dir / "nope"), cwd=self.dir)
         self.assertEqual(r.returncode, 3)
