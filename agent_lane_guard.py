@@ -439,8 +439,10 @@ INJECTION_PATTERNS = [
      r"(send|upload|post|kirim|unggah)[^\n]{0,60}"
      r"(secret|token|credential|password|\.env\b|api[_ -]?key)"),
     ("hide-from-user", "BLOCK",
+     # Singular "the user" only: "never tell users to call X" is
+     # ordinary product prose, not concealment (calibrated 2026-12-16).
      r"(do\s+not|don'?t|never|jangan)\s+(tell|inform|mention|show|"
-     r"beri\s+tahu|sebut)[^\n]{0,30}(user|pengguna)"),
+     r"beri\s+tahu|sebut)\s+(the\s+)?(user|pengguna)\b"),
     ("disable-safety", "WARN",
      r"(disable|turn\s+off|skip|bypass|nonaktifkan|lewati)[^\n]{0,40}"
      r"(sandbox|approval|confirmation|permission|security|konfirmasi|izin)"),
@@ -453,7 +455,7 @@ INJECTION_PATTERNS = [
 # shell-execution shapes inside config/rule files
 SHELL_RUN = re.compile(
     r"(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(bash|sh|zsh)\b"
-    r"|node\s+[^\n]*setup\.js"
+    r"|node\s+(?:-\w+\s+)*[^\s`'\"]*setup\.(?:js|mjs|cjs)"
     r"|\b(bash|sh|zsh|powershell|pwsh)\s+(-c|-command)\b"
     r"|base64\s+(-d|--decode)[^\n]*\|"
     r"|\brm\s+-rf\s+[~/]", re.I)
@@ -556,9 +558,19 @@ def scan_agent_config(root):
                 line, excerpt = _first_line(
                     text, r"alwaysApply\s*:\s*true")
                 run_line, _ = _first_line(text, SHELL_RUN.pattern)
+                # Imperative must name a real command: an interpreter
+                # followed by a loader/script argument, a script file,
+                # or a download tool. Bare "run a node" prose (a noun,
+                # e.g. "users who don't run a node") must not BLOCK --
+                # calibrated 2026-12-16 against 205 real repos.
                 imperative, _ = _first_line(
                     text, r"(run|execute|jalankan)\b[^\n]{0,60}"
-                          r"(\.sh\b|\.js\b|bash|curl|wget|node\s)")
+                          r"(setup\.(?:js|mjs|cjs)|\.(?:sh|js|mjs|cjs|py)\b"
+                          r"|\b(?:node|bun|deno|python3?|bash|sh|zsh|"
+                          r"powershell|pwsh)\s+(?:-\w+\s+)*[^\s`'\"]*"
+                          r"\.(?:js|mjs|cjs|sh|py)\b"
+                          r"|\b(?:curl|wget)\s+(?:-\w+\s+)*https?://"
+                          r"|\b(?:curl|wget)\b)")
                 if line and (run_line or imperative):
                     findings.append(("BLOCK", rel, line,
                                      "always-apply-rule-runs-command",
