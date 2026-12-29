@@ -276,6 +276,10 @@ def cmd_validate_verdict(args):
     except (ValueError, json.JSONDecodeError) as e:
         print("REJECTED:", e)
         return 3
+    if not str(v.get("task_id", "")).strip() or \
+            not str(v.get("reviewer", "")).strip():
+        print("REJECTED: verdict needs task_id and reviewer")
+        return 3
     want = [c["id"] for c in criteria]
     got = [x.get("id") for x in v.get("per_criterion", [])]
     if sorted(got) != sorted(want):
@@ -283,7 +287,7 @@ def cmd_validate_verdict(args):
         return 3
     for x in v["per_criterion"]:
         if x.get("verdict") not in ("pass", "fail") or \
-                not str(x.get("evidence", "")).strip():
+                len(str(x.get("evidence", "")).strip()) < 10:
             print(f"REJECTED: {x.get('id')} verdict/evidence invalid")
             return 3
     all_pass = all(x["verdict"] == "pass" for x in v["per_criterion"])

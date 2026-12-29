@@ -83,7 +83,7 @@ class LaneGuardTest(unittest.TestCase):
         verdict = self.dir / "verdict.json"
         verdict.write_text(json.dumps({
             "task_id": "t1", "reviewer": "r", "overall_verdict": "pass",
-            "per_criterion": [{"id": i, "verdict": "pass", "evidence": "ran it"}
+            "per_criterion": [{"id": i, "verdict": "pass", "evidence": "ran it, exit 0"}
                               for i in "abc"]}))
         r = run("validate-verdict", "--criteria", self.criteria(),
                 "--verdict", str(verdict), cwd=self.dir)
