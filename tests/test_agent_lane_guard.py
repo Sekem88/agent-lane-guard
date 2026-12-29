@@ -51,6 +51,10 @@ class LaneGuardTest(unittest.TestCase):
         b = self.brief("b.md", "worker", ["src/a.py"])
         self.assertEqual(run("check-writeset", a, b, cwd=self.dir).returncode, 3)
 
+    def test_duplicate_write_path_rejected(self):
+        a = self.brief("a.md", "worker", ["src/a.py", "./src/a.py"])
+        self.assertEqual(run("check-writeset", a, cwd=self.dir).returncode, 3)
+
     def test_worker_writing_shared_rejected(self):
         a = self.brief("a.md", "worker", ["README.md"])
         self.assertEqual(run("check-writeset", a, cwd=self.dir).returncode, 3)
