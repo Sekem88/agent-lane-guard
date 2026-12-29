@@ -140,6 +140,10 @@ def cmd_check_writeset(args):
             print(f"REJECTED {f}: no `WRITE: [paths]` line -- "
                   "write-sets must be explicit")
             return 3
+        if len(set(writes)) != len(writes):
+            print(f"REJECTED {f}: duplicate write-set paths -- "
+                  "each path must be claimed exactly once")
+            return 3
     problems, protected = [], []
     for f, role, writes in briefs:
         for w in writes:
