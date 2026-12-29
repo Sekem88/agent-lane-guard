@@ -377,7 +377,7 @@ def cmd_integrate(args):
 
 
 def cmd_summary(args):
-    rows = [r for r in read_jsonl(args.ledger) if r.get("type") == "task"][:args.n]
+    rows = [r for r in read_jsonl(args.ledger) if r.get("type") == "task"][-args.n:]
     if not rows:
         print("Ledger empty -- no recorded tasks yet.")
         return 0
